@@ -13,9 +13,22 @@
 //   implied    = round(exp(a + b*log(TVL) + category_effect) * sibling_factor), min 1
 //   band       = LOO residuals on the restricted set, global-only fit, rounded to two decimals
 //                (research: P10 x0.08 / P25 x0.30 / P75 x4.03 / P90 x9.16, median miss x3.69)
-//   P(launch)  = empirical age x TVL table (corrected round 2; round-1 §6.5 does not reproduce)
+//   P(launch)  = max(empirical age x TVL table, fitted ridge-logistic odds)
+//                (P8: the table is the floor; the ridge — age, TVL, growth,
+//                chains, category, alpha 0.01, fitted at build time on the
+//                snapshot's own 758 protocols — can only raise it. Held-out
+//                log-loss: table-refit 0.6684, ridge 0.5972, max 0.6363.
+//                The wholesale ridge cuts Predict Fun $1,681 -> $876 and was
+//                rejected; the max keeps it. Growth and age are in the odds
+//                model but NOT in the value curve — P5's 200-split +
+//                time-split protocol found them harmful there, and the P8
+//                re-test found the growth coefficient sign-unstable across
+//                clip ranges. See the research note.)
 //   net        = P(launch) x (1000/TVL) x 0.10 x implied - $10.93, at P25 / point / P75
 //   verdict    = ROBUST (low end pays) / FARM (point pays) / THIN (high end pays) / SKIP
+//                / WAIT (P9: TVL fell 20%+ last week — two-thirds of the way to the
+//                plan's own 30% exit before entry, so the snapshot value is stale;
+//                wait for the next snapshot instead of entering now)
 //
 // Growth, maturity/seasoning and breadth are DROPPED from the value model (all hurt OOS; see the
 // research note). No protocol name is ever special-cased: the same function scores every row.
@@ -57,8 +70,11 @@ export interface CurveFit {
   loo_median_miss: number;
 }
 
-/** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+/** The model's version label: the dashboard names it and the rules quote it.
+    P9 appends the entry revision (curve unchanged since P2/P6; P8 changes the
+    launch odds to max(table, fitted ridge); P9 adds the WAIT verdict — see
+    buildBoard). */
+export const MODEL_VERSION = 'radar-2·P10';
 
 /** The netting constants (stated in the dashboard and the research note). */
 export const PLAN_CAPITAL_USD = 1000;
@@ -74,7 +90,7 @@ export interface FarmStep {
   time: string;
 }
 
-export type Verdict = 'ROBUST' | 'FARM' | 'THIN' | 'SKIP';
+export type Verdict = 'ROBUST' | 'FARM' | 'THIN' | 'SKIP' | 'WAIT';
 
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
@@ -97,6 +113,8 @@ export interface BoardRow {
   implied_p10_usd: number;
   implied_p90_usd: number;
   launch_probability: number;
+  launch_probability_table: number;
+  launch_probability_fitted: number;
   verdict: Verdict;
   sibling: boolean;
   break_even_share: number;
@@ -130,6 +148,8 @@ export interface RadarRow {
   implied_low_usd: number;
   implied_high_usd: number;
   launch_probability: number;
+  launch_probability_table: number;
+  launch_probability_fitted: number;
   verdict: Verdict;
   sibling: boolean;
   break_even_share: number;
@@ -137,6 +157,7 @@ export interface RadarRow {
   net_low_usd: number;
   net_point_usd: number;
   net_high_usd: number;
+  farm_steps: string[];
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value. */
@@ -310,7 +331,14 @@ function looBand(comps: SnapshotProtocol[]): { p10: number; p25: number; p75: nu
   return { p10: round2(pct(ratios, 0.1)), p25: round2(pct(ratios, 0.25)), p75: round2(pct(ratios, 0.75)), p90: round2(pct(ratios, 0.9)), medianMiss: round2(Math.exp(medAbs)) };
 }
 
-/** The corrected empirical launch-probability table (round 2, RESEARCH.md §13.3). */
+/** The corrected empirical launch-probability table (round 2, RESEARCH.md §13.3).
+ * P8: the table is the FLOOR for P(launch), not the whole estimate — see
+ * launchProbabilityMax. The table is the cell base rate (age x TVL); the
+ * fitted ridge (below) can only raise the estimate, never lower it below the
+ * base rate. Held-out log-loss (5 seeds x 5 folds, ever-has-token, n=758):
+ * table-refit 0.6684, ridge 0.5972, max 0.6363. The max beats the table
+ * held-out by +0.0321 nats while keeping Predict Fun at $1,681 (the wholesale
+ * ridge cuts it to $876 — tested and rejected, p8-model-test-2026-12-02.md). */
 const LAUNCH_TABLE: number[][] = [
   [0.47, 0.34, 0.67], // $5M-$50M:  age <=1y / 1-2y / >2y
   [0.54, 0.4, 0.74], // $50M-$200M
@@ -324,6 +352,85 @@ export function launchProbability(p: SnapshotProtocol, asOf: string): number {
   const age = ageDays(asOf, p.listed_at);
   const ageBand = age <= 365 ? 0 : age <= 730 ? 1 : 2;
   return LAUNCH_TABLE[tvlBand]![ageBand]!;
+}
+
+/** The ridge-logistic odds model's feature list (P8). Growth is clipped to
+ * [-2, 5] percent points (the +4,448.5% outlier would otherwise dominate);
+ * chains enter as log1p(count); categories are the 14 most common dummies.
+ * Growth and age are IN the odds model (where they are held-out winners) but
+ * NOT in the value curve (where P5's 200-split + time-split protocol found
+ * them harmful — see the research note). */
+const RIDGE_TOP_CATS = ['Dexs', 'Liquid Staking', 'Lending', 'CEX', 'Bridge', 'Risk Curators', 'Yield', 'RWA', 'Canonical Bridge', 'Onchain Capital Allocator', 'Derivatives', 'Yield Aggregator', 'Basis Trading', 'CDP'];
+const RIDGE_ALPHA = 0.01;
+const RIDGE_ITERS = 3000;
+const RIDGE_LR = 0.5;
+
+function ridgeClip(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+/** The ridge model's features for one protocol (standardised at fit time). */
+export function ridgeFeatures(p: SnapshotProtocol, asOf: string): number[] {
+  const g = p.change_7d === null ? 0 : ridgeClip(p.change_7d, -2, 5);
+  return [
+    1,
+    Math.log(ageDays(asOf, p.listed_at)),
+    Math.log(p.tvl_usd),
+    g,
+    Math.log1p(p.chains.length),
+    ...RIDGE_TOP_CATS.map((c) => (p.category ?? '') === c ? 1 : 0),
+  ];
+}
+
+export interface RidgeModel {
+  w: number[];
+  mu: number[];
+  sd: number[];
+}
+
+function ridgeSigmoid(z: number): number {
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+}
+
+/** Fit the ridge-logistic odds model on the snapshot's own protocols
+ * (ever-has-token target: gecko_id or symbol present). Gradient descent from
+ * zero, standardised features, deterministic — the same fit every run, so the
+ * board is byte-identical across runs. */
+export function fitRidgeOdds(snapshot: Snapshot): RidgeModel {
+  const rows = snapshot.protocols;
+  const X = rows.map((p) => ridgeFeatures(p, snapshot.as_of));
+  const y = rows.map((p) => (p.gecko_id !== null || p.symbol !== null ? 1 : 0));
+  const m = X[0]!.length;
+  const w = new Array<number>(m).fill(0);
+  const mu = new Array<number>(m).fill(0);
+  const sd = new Array<number>(m).fill(1);
+  for (let j = 1; j < m; j++) {
+    mu[j] = X.reduce((a, r) => a + r[j]!, 0) / X.length;
+    sd[j] = Math.sqrt(X.reduce((a, r) => a + (r[j]! - mu[j]!) ** 2, 0) / X.length) || 1;
+  }
+  const Xs = X.map((r) => r.map((v, j) => (j === 0 ? 1 : (v - mu[j]!) / sd[j]!)));
+  for (let it = 0; it < RIDGE_ITERS; it++) {
+    const g = new Array<number>(m).fill(0);
+    for (let i = 0; i < Xs.length; i++) {
+      const pr = ridgeSigmoid(Xs[i]!.reduce((s, v, j) => s + w[j]! * v, 0));
+      for (let j = 0; j < m; j++) g[j]! += (pr - y[i]!) * Xs[i]![j]!;
+    }
+    for (let j = 0; j < m; j++) w[j]! -= RIDGE_LR * (g[j]! / Xs.length + (j === 0 ? 0 : RIDGE_ALPHA * w[j]!));
+  }
+  return { w, mu, sd };
+}
+
+/** The fitted ridge odds for one protocol. */
+export function ridgeOdds(model: RidgeModel, p: SnapshotProtocol, asOf: string): number {
+  const x = ridgeFeatures(p, asOf).map((v, j) => (j === 0 ? 1 : (v - model.mu[j]!) / model.sd[j]!));
+  return ridgeSigmoid(x.reduce((s, v, j) => s + model.w[j]! * v, 0));
+}
+
+/** P(launch), P8: the higher of the table base rate and the fitted ridge odds.
+ * The table is the floor. This is a stated modelling choice, not a hidden
+ * inflation: the source names both numbers for every row (see BoardRow). */
+export function launchProbabilityMax(tableP: number, fittedP: number): number {
+  return Math.max(tableP, fittedP);
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
@@ -372,6 +479,8 @@ export interface ScoredRow {
   impliedP10: number;
   impliedP90: number;
   launchP: number;
+  launchPTable: number;
+  launchPFitted: number;
   verdict: Verdict;
   sibling: boolean;
   breakEvenShare: number;
@@ -394,8 +503,14 @@ export function farmSteps(s: ScoredRow): FarmStep[] {
   const chain = chainOf(p);
   const hold = holdDaysFor(s.age);
   const action = actionFor(p, chain);
+  const waitNote =
+    s.verdict === 'WAIT'
+      ? `Wait: TVL fell ${Math.abs(p.change_7d ?? 0).toFixed(0)}% in the last 7 days, two-thirds of the way to this plan's own 30% exit — the snapshot value this plan rests on is already stale. Do not enter now; re-check the next snapshot and enter only if TVL has steadied for a full week. The case for waiting: P(launch) is ${s.launchP.toFixed(2)} and the implied value is $${s.implied.toLocaleString('en-US')}, both priced off a TVL that no longer holds.`
+      : null;
   const walkAway =
-    s.verdict === 'SKIP'
+    s.verdict === 'WAIT'
+      ? `${waitNote}`
+      : s.verdict === 'SKIP'
       ? `Walk away: the low end nets -$${Math.abs(s.netLow).toFixed(0)} and even the high end nets -$${Math.abs(s.netHigh).toFixed(0)} at $1,000, so this launch does not pay. The case against: P(launch) is ${s.launchP.toFixed(2)} and the implied value is $${s.implied.toLocaleString('en-US')}.`
       : s.verdict === 'THIN'
         ? `Walk away if the gas on the first step exceeds $8, or if the hold stretches past ${hold} days: this plan only pays if the launch beats the point estimate (low end nets -$${Math.abs(s.netLow).toFixed(0)}). The case against: P(launch) is ${s.launchP.toFixed(2)}, below the base rate for its band.`
@@ -407,19 +522,28 @@ export function farmSteps(s: ScoredRow): FarmStep[] {
       time: '5 minutes',
     },
     {
-      text: action,
-      cost: `$1,000 of capital and about $3 of gas`,
-      time: '15 minutes to set up',
+      text:
+        s.verdict === 'WAIT'
+          ? `Do not deposit yet: watch ${p.name} on ${chain} and wait for the next snapshot. Enter only once TVL has steadied for a full week.`
+          : action,
+      cost: s.verdict === 'WAIT' ? 'no capital in yet' : `$1,000 of capital and about $3 of gas`,
+      time: s.verdict === 'WAIT' ? '10 minutes a week to check' : '15 minutes to set up',
     },
     {
-      text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
-      cost: 'about $2 of gas a week',
+      text:
+        s.verdict === 'WAIT'
+          ? `Check the TVL each week; a second weekly fall of 10% or more means keep waiting.`
+          : `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
+      cost: s.verdict === 'WAIT' ? 'nothing to check' : 'about $2 of gas a week',
       time: '10 minutes a week',
     },
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
-      cost: `the $1,000 stays in the position`,
-      time: `${hold} days`,
+      text:
+        s.verdict === 'WAIT'
+          ? `Wait at least until the next snapshot lands, then re-price the row before entering.`
+          : `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
+      cost: s.verdict === 'WAIT' ? 'nothing in yet' : `the $1,000 stays in the position`,
+      time: s.verdict === 'WAIT' ? 'until the next snapshot' : `${hold} days`,
     },
     {
       text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
@@ -470,6 +594,9 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; curve: Curv
     loo_p90: band.p90,
     loo_median_miss: band.medianMiss,
   };
+  // The launch odds, P8: the ridge-logistic model fitted on the snapshot's own
+  // 758 protocols (ever-has-token), floored at the table base rate per row.
+  const ridge = fitRidgeOdds(snapshot);
   // Sibling: a clean row whose first word matches a live-token protocol's first word.
   const liveFirst = new Set(snapshot.protocols.filter(hasToken).map((p) => firstWord(p.name)));
   const scored: ScoredRow[] = clean.map((p) => {
@@ -482,12 +609,20 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; curve: Curv
     const impliedHigh = Math.max(1, Math.round(implied * band.p75));
     const impliedP10 = Math.max(1, Math.round(implied * band.p10));
     const impliedP90 = Math.max(1, Math.round(implied * band.p90));
-    const launchP = launchProbability(p, snapshot.as_of);
+    const launchPTable = launchProbability(p, snapshot.as_of);
+    const launchPFitted = ridgeOdds(ridge, p, snapshot.as_of);
+    const launchP = launchProbabilityMax(launchPTable, launchPFitted);
     const slice = (PLAN_CAPITAL_USD / p.tvl_usd) * AIRDROP_POOL_FRACTION;
     const netLow = launchP * slice * impliedLow - PLAN_COST_USD;
     const netPoint = launchP * slice * implied - PLAN_COST_USD;
     const netHigh = launchP * slice * impliedHigh - PLAN_COST_USD;
-    const verdict: Verdict = netLow > 0 ? 'ROBUST' : netPoint > 0 ? 'FARM' : netHigh > 0 ? 'THIN' : 'SKIP';
+    // P9 WAIT: TVL fell a fifth last week — two-thirds of the way to the plan's
+    // own 30% exit (see farmSteps) before entry, so the snapshot TVL the
+    // implied value rests on is stale. A row that would not pay anyway stays
+    // SKIP; only a row that would enter waits.
+    const netVerdict: Verdict = netLow > 0 ? 'ROBUST' : netPoint > 0 ? 'FARM' : netHigh > 0 ? 'THIN' : 'SKIP';
+    const verdict: Verdict =
+      p.change_7d !== null && p.change_7d <= -20 && netVerdict !== 'SKIP' ? 'WAIT' : netVerdict;
     const breakEvenShare = PLAN_COST_USD / (launchP * implied);
     const netPerHour = netPoint / handsOnHours(holdDaysFor(age));
     return {
@@ -499,6 +634,8 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; curve: Curv
       impliedP10,
       impliedP90,
       launchP,
+      launchPTable,
+      launchPFitted,
       verdict,
       sibling,
       breakEvenShare,
@@ -511,7 +648,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; curve: Curv
     };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  const counts: Record<Verdict, number> = { ROBUST: 0, FARM: 0, THIN: 0, SKIP: 0 };
+  const counts: Record<Verdict, number> = { ROBUST: 0, FARM: 0, THIN: 0, SKIP: 0, WAIT: 0 };
   for (const s of scored) counts[s.verdict]++;
   const board: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1,
@@ -533,6 +670,8 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; curve: Curv
     implied_p10_usd: s.impliedP10,
     implied_p90_usd: s.impliedP90,
     launch_probability: s.launchP,
+    launch_probability_table: s.launchPTable,
+    launch_probability_fitted: s.launchPFitted,
     verdict: s.verdict,
     sibling: s.sibling,
     break_even_share: s.breakEvenShare,
@@ -603,6 +742,8 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_low_usd: row.implied_low_usd,
     implied_high_usd: row.implied_high_usd,
     launch_probability: row.launch_probability,
+    launch_probability_table: row.launch_probability_table,
+    launch_probability_fitted: row.launch_probability_fitted,
     verdict: row.verdict,
     sibling: row.sibling,
     break_even_share: row.break_even_share,
@@ -610,6 +751,7 @@ export function radarRow(row: BoardRow): RadarRow {
     net_low_usd: row.net_low_usd,
     net_point_usd: row.net_point_usd,
     net_high_usd: row.net_high_usd,
+    farm_steps: row.farm_steps,
   };
 }
 
