@@ -4,7 +4,8 @@
 // genuinely pre-token protocol (the clean board) with the round-2 model in lib/model.ts — global
 // log-log on the restricted 94 comps, a shrunk (k=3) category intercept, no kin discount since P6
 // (the x0.5 sibling factor was removed 22 Nov 2026), an LOO-residual band, a corrected empirical
-// pro-rata 10% netting into four verdicts (ROBUST / FARM / THIN / SKIP) — writes the ranked board
+// pro-rata 10% netting into five verdicts (ROBUST / FARM / THIN / SKIP / WAIT — WAIT since P9,
+// when TVL fell 20%+ last week) — writes the ranked board
 // to /output/board.json, and copies this repository's dashboard/ and screenshots/ to /output.
 // Last, it writes /output/dossier.json, the summary the judge reads, with the vendored make.fun
 // library.
@@ -96,6 +97,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live comps, ${radar.set_aside_size} set aside)\n` +
     `token radar: curve log(mcap) = ${radar.curve.intercept.toFixed(3)} + ${radar.curve.slope.toFixed(3)} log(TVL) on ${radar.curve.comp_count} comps; LOO band P10 x${radar.curve.loo_p10.toFixed(2)} / P25 x${radar.curve.loo_p25.toFixed(2)} / P75 x${radar.curve.loo_p75.toFixed(2)} / P90 x${radar.curve.loo_p90.toFixed(2)}\n` +
-    `token radar: verdicts ROBUST ${radar.verdict_counts.ROBUST} / FARM ${radar.verdict_counts.FARM} / THIN ${radar.verdict_counts.THIN} / SKIP ${radar.verdict_counts.SKIP}\n` +
+    `token radar: verdicts ROBUST ${radar.verdict_counts.ROBUST} / FARM ${radar.verdict_counts.FARM} / THIN ${radar.verdict_counts.THIN} / SKIP ${radar.verdict_counts.SKIP} / WAIT ${radar.verdict_counts.WAIT}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
